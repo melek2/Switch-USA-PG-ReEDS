@@ -85,6 +85,8 @@ download_gdrive_files:
   # https://drive.google.com/drive/folders/11rzMZSKyV4lq6Td6TPvvHfdI9WC4neLL?usp=drive_link)
   pg_data/resource_groups/ReEDS-cpas-patched.zip: https://drive.google.com/file/d/1dlFY9GqWf8gvMfk8o1niucZFeGXq0FEZ/view?usp=drive_link
   pg_data/resource_groups/existing_resource_groups-patched.zip: https://drive.google.com/file/d/1z-Cyumft3PXO6JJj7_iYm1x8HAWRIlUE/view?usp=drive_link
+  pg/extra_inputs/load_adjustments_to2050.csv.zip: https://drive.google.com/file/d/1cGC2v-D4D7fwQT4TrZmS1yCCfBndqpC-/view?usp=drive_link
+  adjust/adjust_data/reeds_data.zip: https://drive.google.com/file/d/110Qx7dFFQufJSjMI1TGKlrt0TmTvLMVJ/view?usp=drive_link
   
 # retrieve individual files from urls, possibly expanding into folders
 # note: .zip files will be replaced by their expanded version, likely

@@ -15,6 +15,9 @@ import gdown, yaml
 
 def unzip_if_needed(filename):
     filepath = Path(filename)
+    if filepath.name.endswith(".csv.zip"):
+        # PowerGenome/pandas read zipped csvs directly; keep these compressed
+        return
     if filepath.suffix == ".zip":
         print(f"unzipping {filepath}")
         with zipfile.ZipFile(filepath, "r") as zip_ref:

@@ -1,11 +1,255 @@
-# Introduction
+# Switch-USA-PG-ReEDS — REAM Lab edition
 
-The sections below show how to use this repository. Note that this will take
-about 25 GB of storage on your computer before you start generating model
-inputs. Most of this is used by the PowerGenome input files that will be
-stored in the `pg_data` directory (9.2 GB).
+This repository builds [Switch](https://switch-model.org/) capacity-expansion
+models of the continental US from [PowerGenome](https://github.com/PowerGenome/PowerGenome)
+data, using NREL ReEDS balancing areas (134 "p-regions") as the building blocks.
+You choose how to aggregate those p-regions into model zones, and the pipeline
+produces a complete set of Switch inputs for your aggregation: existing and
+new-build generators, wind/solar sites clustered from hundreds of thousands of candidate
+project areas, hourly profiles for the 2006–2013 historical weather years, loads, fuels,
+transmission, and policies.
 
-# Install VS Code and Python Extensions
+This is the REAM Lab's adaptation of
+[switch-model/Switch-USA-PG-ReEDS](https://github.com/switch-model/Switch-USA-PG-ReEDS)
+by Matthias Fripp and Greg Schivley. The main additions here are a workflow for
+defining **your own model regions** with the
+[PowerGenome GUI](https://gschivley.github.io/PowerGenome-tools/web/) and the
+heavily annotated **`pg/SettingsBuilder.ipynb`** notebook, which turns a GUI
+export into a runnable set of PowerGenome settings. If you are comfortable with
+Switch but new to PowerGenome, the notebook doubles as a guided tour of every
+PowerGenome setting this pipeline uses.
+
+## Pipeline at a glance
+
+1. **Set up** the conda environment and download ~10 GB of PowerGenome data
+   (one time).
+2. **Define your regions** on Sheet2 of `regions/hierarchy_withanalysis.xlsx`
+   and generate the YAML with `regions/make_region_definitions.py`, then
+   **load it into the PowerGenome GUI** and configure technologies, fuels, and
+   planning years; export.
+3. **Run `pg/SettingsBuilder.ipynb`** to combine your GUI export with the
+   reference settings into a complete settings folder plus a matching
+   resource-groups folder.
+4. **Run `pg_to_switch.py`** to convert PowerGenome data into Switch input
+   directories.
+5. **Solve with Switch** from the `switch/` folder, locally or on your cluster.
+
+Plan on roughly 25 GB of disk before you start generating model inputs, most of
+it in `pg_data/`.
+
+## 1. Set up software
+
+You need git, a conda distribution
+([Miniforge](https://conda-forge.org/download/) recommended), and a solver.
+If you're new to VS Code or conda, [Appendix A](#appendix-a-step-by-step-install-walkthrough)
+has a step-by-step walkthrough for this whole section.
+`environment.yml` installs Gurobi, MOSEK, and HiGHS; Gurobi and MOSEK need
+(free academic) licenses, while HiGHS works without one. Large models solve
+much faster with a commercial barrier solver, so getting a MOSEK or Gurobi
+academic license is worth it.
+
+Run these commands in a terminal (VS Code: Terminal > New Terminal):
+
+```bash
+# clone the Switch-USA-PG-ReEDS repository and PowerGenome submodule
+git clone https://github.com/REAM-lab/Switch-USA-PG-ReEDS --recurse-submodules
+cd Switch-USA-PG-ReEDS
+
+# update conda itself
+conda update -y -n base -c conda-forge conda
+
+# create the Switch/PowerGenome environment (takes a few minutes to solve)
+conda env create -n switch-pg-reeds -f environment.yml
+
+# activate the new environment
+conda activate switch-pg-reeds
+
+# install the bundled PowerGenome fork (v0.7 + ReEDS/Switch patches)
+cd PowerGenome
+pip install -e .
+cd ..
+```
+
+The environment installs Switch 2.0.9 from conda-forge and pins Python 3.10 and
+the package versions PowerGenome 0.7 needs (pandas 1.4, numpy 1.23, an older
+PUDL, etc.) — don't "upgrade" packages inside this environment. The
+`PowerGenome/` submodule points at the lab's patched fork
+(`melek2/PowerGenome`, branch `switch-reeds`); `git pull --recurse-submodules`
+keeps both in sync later.
+
+Quick check that everything landed:
+
+```bash
+switch --version                      # 2.0.9
+python -c "import powergenome; print(powergenome.__file__)"
+```
+
+## 2. Download PowerGenome data (one time)
+
+```bash
+python download_pg_data.py
+```
+
+This reads `pg_data.yml` and downloads everything the pipeline needs into
+`pg_data/` (git-ignored): a "retro"-schema PUDL database (EIA plant and unit
+data), the PowerGenome misc-tables database (ReEDS loads, ATB costs, fuel
+prices), hourly wind/solar/offshore profiles and site maps produced with NREL's
+reV tool, NREL distributed-PV data, and the patched resource-group folders that
+describe candidate project areas. It also fetches
+`pg/extra_inputs/load_adjustments_to2050.csv.zip` (hourly load-adjustment
+profiles — US exports and load growth — through 2050) and finishes by writing `pg/settings/env.yml` with absolute paths
+for your machine — so re-run it if you ever move the repository.
+
+Two useful behaviors: a bare run re-downloads everything, but any command-line
+words act as a filter, e.g. `python download_pg_data.py load_adjustments`
+fetches just the entries whose destination contains that text. And any plain
+`.zip` archives are expanded and deleted after download, except `.csv.zip`
+files, which PowerGenome reads directly and which stay compressed.
+
+Then apply announced near-term coal retirements (from Global Energy Monitor's
+coal plant tracker, stored in `pg/extra_inputs/`) to the local EIA 860m data:
+
+```bash
+python update_coal_closures.py
+```
+
+## 3. Build your own study
+
+### 3.1 Define your model regions
+
+Region definition is the first step. You will need to write a
+YAML with two keys: `model_regions` (your zone names) and
+`region_aggregations` (which of the 134 ReEDS p-regions make up each zone) to 
+be loaded into the GUI. You may also play around with the GUI's built-in region 
+clustering options. If you want to define your own regions, you can use 
+`regions/hierarchy_withanalysis.xlsx` Sheet2 to define your region breakdown. The 
+current file contains a worked out example from Melek's 46-region study. Once 
+you've defined your modeled regions in Sheet2, run `regions/make_region_definitions.py` 
+to get your ready-to-use PowerGenome region-definition YAML. Singleton zones
+are fine (`San_Diego: [p11]`), and BAs you leave unassigned are simply excluded
+from the model (the script lists them) -- handy for e.g. WECC-only studies.
+```bash
+python regions/make_region_definitions.py          # Sheet2 -> regions/region_definitions.yml
+python regions/make_region_definitions.py --map    # ... plus a colored map of the zones
+```
+
+### 3.2 Configure the rest in the PowerGenome GUI
+
+Open <https://gschivley.github.io/PowerGenome-tools/web/>. On the **Regions**
+tab, switch to Manual mode, paste your YAML, and click *Load from YAML*; you
+can still refine assignments on the map before "Finalize Manual Regions". (The
+GUI also offers automatic transmission-based clustering if you want a
+machine-suggested aggregation to start from; export its YAML output and save
+it with your study.) Then work through the remaining tabs: planning periods
+and dollar year, existing-plant clustering, new-build ATB technologies, fuels,
+optional RPS/CES policies, interconnection (this is where you click *Generate
+Resource Group Files* to build the wind/solar cost tables for your zones), and
+renewables clustering. Export everything as a ZIP.
+
+The export contains seven settings `.yml` files, wind/solar cost tables
+recomputed for your zone boundaries (`resource_groups_resource_groups/*.parquet`), 
+and inter-zone transmission costs. Unzip it to `pg/powergenome_settings/`.
+
+The GUI targets PowerGenome v0.8 while this pipeline runs v0.7, and it emits
+only 7 of the 15 settings files `pg_to_switch.py` needs. That gap is
+what the notebook addresses.
+
+### 3.3 Go through `pg/SettingsBuilder.ipynb`
+
+Open the notebook in the `switch-pg-reeds` environment and edit the three paths
+in the Setup cell:
+
+```python
+REPO_ROOT           = Path("/path/to/your/clone")
+GUI_SETTINGS_DIR    = REPO_ROOT / "pg" / "powergenome_settings" / "settings"
+OUTPUT_SETTINGS_DIR = REPO_ROOT / "pg" / "settings_mystudy"   # any settings_<name>
+```
+
+Then run it top to bottom, reading as you go — each section explains what the
+file controls, what the notebook takes from your GUI export versus the
+reference, and which knobs you might change (renewable-site clustering,
+retirement ages, transmission limits, time sampling, ...). Along the way it:
+
+- translates GUI v0.8 parameter names to the v0.7 names PowerGenome expects;
+- builds `pg/resource_groups_<name>/` from the downloaded reference groups with
+  your GUI's zone-specific wind/solar tables swapped in, patches broken file
+  references, and validates that PowerGenome can actually load every group;
+- remaps everything keyed by p-region (fuel regions, cost multipliers,
+  capacity reserves) onto your zones;
+- registers your case in `pg/extra_inputs/scenario_inputs.csv` and
+  `scenario_management.yml` so the time sampling, planning years, and case id
+  stay consistent (the auto-add cell shows its plan first; set
+  `APPLY_CHANGES = True` there to write it) (see the notes on the scenario system in section 11 of the
+  notebook);
+- the notebook ends with a printed `pg_to_switch.py` command for your case.
+
+### 3.4 Generate Switch inputs
+
+```bash
+python pg_to_switch.py pg/settings_mystudy switch/in --case-id <case> [--year YYYY ...]
+```
+
+Repeat `--case-id`/`--year` for multiple cases or years; if you omit them, you will build
+everything defined in `scenario_inputs.csv` (not recommended). With several years,
+ the default is one multi-year foresight model (inputs land in `switch/in/foresight/<case>/`);
+add `--myopic` for separate single-year models (`switch/in/<year>/<case>/`) that chain investment decisions forward through `study_modules.prepare_next_stage`.
+
+After writing each model directory, `pg_to_switch.py` automatically runs
+`adjust/clean_inputs.py` (configured in the settings' `switch.yml`), which
+enriches `gen_info.csv` with EIA unit details, fills geothermal capacity caps
+and waste-biomass supply curves from ReEDS data, and fixes a few
+aggregation-related infeasibilities. It also writes `switch/in/scenarios_<case>.txt`
+files containing ready-made solve arguments for each case.
+
+### 3.5 Solve with Switch
+
+Solve from inside `switch/` — that's where `modules.txt` and `options.txt`
+live, and Switch picks them up from the working directory:
+
+```bash
+cd switch
+switch solve --inputs-dir in/2035/<case> --outputs-dir out/2035/<case>
+```
+
+or run a whole case (all years, with myopic chaining handled for you) from the
+generated scenario file:
+
+```bash
+switch solve-scenarios --scenario-list in/scenarios_<case>.txt
+```
+
+`modules.txt` uses standard Switch 2.0.9 modules. `options.txt` sets MOSEK
+barrier by default and contains tested option strings for Gurobi, HiGHS, and
+COPT to swap in. `switch/study_modules/` holds extensions developed by Dr. Matthias Fripp
+(regional carbon and RPS policies, planning reserves, capacity limits, infeasibility
+diagnosis, ...) you can add via `--include-module study_modules.<name>` or by
+listing them in `modules.txt`.
+
+## Repository map
+
+| Path | What it is |
+| --- | --- |
+| `pg/SettingsBuilder.ipynb` | GUI export → complete PowerGenome settings; the core of the workflow |
+| `pg/settings/` | Reference settings (original repo's settings which use PG v0.7) that the notebook uses as its skeleton |
+| `pg/settings_AQ/`, `pg/resource_groups_AQ/` | Frozen notebook outputs for the 46-zone AQ study (worked example) |
+| `pg/powergenome_settings_46regions/` | The GUI export behind that example |
+| `pg/extra_inputs/` | Shared CSVs: scenario definitions, emission policies, transmission costs/limits, plant→region map, ... |
+| `pg_data.yml`, `download_pg_data.py` | Manifest and downloader for external data (`pg_data/`, git-ignored) |
+| `pg_to_switch.py`, `conversion_functions.py` | PowerGenome → Switch input conversion |
+| `adjust/` | Post-conversion input fixes; `clean_inputs.py` runs automatically, the rest are the original repo's scripts (disabled) |
+| `switch/` | `modules.txt`, `options.txt`, optional `study_modules/`, and (after setup) `in/`, `out/` |
+| `regions/` | Region-definition kit: `hierarchy_withanalysis.xlsx` (plan zones on Sheet2) and `make_region_definitions.py` (Sheet2 → GUI-ready YAML, with validation and an optional map) |
+| `make_*.py`, `update_coal_closures.py`, `patch_pg_resource_groups.py` | Scripts that created/refresh the data in `pg/extra_inputs/` and on the download server (each script's docstring and `pg_data.yml` document the sources) |
+| `compare_switch_inputs.py`, `switch/summarize_inputs.py` | Debugging helpers for comparing/summarizing generated inputs |
+
+## Appendix A: step-by-step install walkthrough
+
+These are the step-by-step instructions from the original repository,
+kept for anyone new to VS Code or conda. The actual commands (fork, clone,
+environment creation, PowerGenome install) live in [section 1](#1-set-up-software)
+-- run those; this appendix covers everything around them.
+
+### A.1 Install VS Code and Python extensions
 
 We assume you are using the Visual Studio Code (VS Code) text editor to view and
 edit code and data files and run Switch. You can use a different text editor
@@ -53,13 +297,13 @@ such as the .csv files used by Switch:
 - Type “excel viewer” in the search box, then click to install the Excel Viewer
   extension (this is also optional, but gives a nice grid view of .csv files):
 
-# Install Python/conda environment
+### A.2 Install a conda distribution (Miniforge)
 
 We recommend that you install Miniforge for your platform following the
 instructions below. If you already have Miniforge, Miniconda or Anaconda, you
 can skip ahead to the next section. 
 
-## Windows
+#### Windows
 
 Download and run the Miniforge installer from
 [https://conda-forge.org/download/]. You may ignore the options to "Add
@@ -81,7 +325,7 @@ Then close the terminal pane by clicking the trash can icon next to the name of
 the terminal on the right side (you may need to hover your cursor over the name
 to get it to appear).
 
-## Linux/macOS
+#### Linux/macOS
 
 Miniforge does not have a graphical installer for Linux and macOS. The easiest
 way to insall on these platforms is to open VS Code, choose Terminal > New
@@ -108,47 +352,15 @@ Anaconda account and receive commercial emails (at least until you unsubscribe).
 Or you could avoid the login and emails by installing a Miniconda .pkg file from
 [https://repo.anaconda.com/miniconda/].
 
+### A.3 Point VS Code at the environment
 
-# Setup modeling software
+Choose File > Open Folder... and open your clone of this repository (you can
+repeat this step anytime you want to work with the repository in the future).
+Open a terminal pane with Terminal > New Terminal and run the commands from
+[section 1](#1-set-up-software) if you haven't yet. Then set VS Code to use the
+switch-pg-reeds conda environment for any future work in this directory:
 
-Open VS Code if it is not open already. 
-
-Choose File > Open Folder... and open the parent folder where you want to place
-this repository. e.g., if you want the model to be stored in
-a Switch-USA-PG-ReEDS folder inside Documents, open Documents now.
-
-Open a new terminal pane: Terminal > New Terminal
-
-Run these commands in the terminal pane:
-
-```
-# update conda itself
-conda update -y -n base -c conda-forge conda
-
-# Create Switch/PowerGenome Python environment (may take a few minutes to solve environment)
-conda env create -n switch-pg-reeds --env-spec environment.yml --file https://github.com/switch-model/Switch-USA-PG-ReEDS/raw/refs/heads/main/environment.yml
-
-# Activate the new environment
-conda activate switch-pg-reeds
- 
-# clone the Switch-USA-PG-ReEDS repository and PowerGenome submodule
-git clone https://github.com/switch-model/Switch-USA-PG-ReEDS --recurse-submodules --depth=1
-
-# install PowerGenome from the local sub-repository
-cd Switch-USA-PG-ReEDS
-cd PowerGenome
-pip install -e .
-```
-
-Next choose File > Open Folder..., navigate to the Switch-USA-PG-ReEDS folder
-you just created and choose "Open" or "Select Folder". You can repeat this step
-anytime you want to work with this repository in the future. (You may now close 
-the window you previously had open on the parent folder.)
-
-Set VS Code to use the switch-pg-reeds conda environment for any future work in
-this directory:
-
-- Press shift-ctrl-P (Windows) or shift-command-P (Mac). 
+- Press shift-ctrl-P (Windows) or shift-command-P (Mac).
 - Choose `Python: Select Interpreter`.
 - Select the switch-pg-reeds environment.
 
@@ -157,40 +369,12 @@ File > Preferences > Settings (on Windows) or Code > Settings... > Settings (on
 macOS), then search for "locator" and change `Python: Locator` from "native" to
 "js". Then try the `Python: Select Interpreter` command again.
 
-# Download and patch PowerGenome input data and configure PowerGenome to use it
+## Appendix B: how the PowerGenome scenario system works
 
-In VS Code, choose Terminal > New Terminal, then run these commands in the
-terminal pane (inside the Switch-USA-PG-ReEDS directory):
-
-```
-# next line is not needed if prompt already says (switch-pg-reeds)
-conda activate switch-pg-reeds
-
-# download upstream data used by PowerGenome
-python download_pg_data.py
-
-# if you've previously run pg_to_switch.py in this directory, run 
-# one of these commands to clear the cluster cache and use the 
-# newer resource groups:
-# macOS / Linux:
-rm -rf pg/extra_inputs/cluster_assignments
-# Windows:
-rmdir /s /q pg\extra_inputs\cluster_assignments
-
-# apply expected coal plant retirements to the EIA 860m workbook
-python update_coal_closures.py
-
-# create the custom load profiles used for this study 
-# (too large to store on github)
-python make_study_loads.py
-```
-
-If you prefer to use the ReEDS standard loads instead of the our load growth
-schedule, you can skip the last command above and instead comment out
-`regional_load_fn` in `pg/settings/demand.yml/` and set `load_source_table_name:
-load_curves_nrel_reeds` in the same file.
-
-# Notes about PowerGenome scenario configuration
+Original Repo's explanation of the settings-management system, lightly edited. It
+describes the reference folder `pg/settings/`, but the same mechanics apply to
+any `pg/settings_<name>/` folder the notebook generates; the notebook's
+section 11 walks through the same system with worked examples.
 
 `pg/settings/` holds the settings used for all scenarios in this study in a
 collection of `*.yml` files. In addition to these, tabular data is stored in
@@ -207,220 +391,7 @@ and off in the `settings_management` key (in
 all the *.yml files with new values reflecting the flag setting.
 
 Currently, the most useful flag is `time_series`, which can be all 7 years of
-data (case ID `p1`), 4 sample weeks (case ID `s4` and `s4_flat`) or 20x1 sample
+data (case ID `p1`), 4 sample weeks (case IDs `s4x5` and `s4x5_flat`) or 20x1 sample
 days (case ID `s20x1`, `s20x1_flat` and `s20x1_decarb`). Cases ending with
 `_flat` have no load growth, and cases with `_decarb` have deep decarbonization
 ($200 national carbon tax).
-
-# Generate Switch inputs
-
-To setup one model case for one year for testing, you can run this command in
-the VS Code terminal pane (after running `conda activate switch-pg-reeds` if
-needed):
-
-```
-# setup one example case (specify case-id and year)
-
-# s20x1 uses our standard assumptions and 20x1 day time sampling;
-# use s4x1 if you need a smaller and faster model for testing.
-python pg_to_switch.py pg/settings switch/in/ --case-id s20x1 --year 2030
-
-# (p1 uses all weather years (2006-13) as a single timeseries, which can't
-# be solved but is relatively quick to generate and useful for inspection)
-python pg_to_switch.py pg/settings switch/in/ --case-id p1 --year 2030
-```
-
-The `pg_to_switch.py` script uses settings from the first directory you specify
-(`pg/settings`) and places Switch model input files below the second directory
-you specify (`switch/in/`), e.g., in `switch/in/2030/s20x1/`.
-
-To generate data for a specific model case, use `--case-id <case_name>`. To
-generate data for multiple cases, use `--case-id <case_1> --case-id <case_2>`,
-etc. If you omit the `--case-id` flag, `pg_to_switch.py` will generate inputs
-for all available cases.
-
-Similarly, to generate data for a specific year, use `--year NNNN`, for multiple
-years, use `--year MMMM --year NNNN`, etc. If you omit the `--year` flag,
-`pg_to_switch.py` will generate inputs for all available years.
-
-By default, `pg_to_switch.py` will generate foresight models for each case-id
-when multiple years are requested. In this case, each model will use all
-available years of data. If you'd like to make single-period (myopic) models,
-you can use the `--myopic` flag.
-
-For the previous MIP project, most cases were setup as myopic models, where one
-model was created for each case for each reference year, then they were solved
-in sequence, from the first to the last, with extra code to carry construction
-plans and retirements forward to later years. That code is available in this
-repository if needed (see `scenarios.txt` files generated by `pg_to_switch.py`
-and `switch/study_modules/prepare_next_stage.py`).
-
-(Note: for comparison, you can generate GenX inputs by running `mkdir -p
-genx/in`, then `run_powergenome_multiple -sf pg/settings -rf genx/in -c s20x1`.
-They will stored in `genx/in`.)
-
-# Run Switch
-
-You can solve individual cases like this:
-
-```
-cd switch
-# 4 x 1-day sample timeseries (good test case)
-switch solve --inputs-dir in/2030/s4x1 --outputs-dir out/2030/s4x1
-# all-weather-years (not actually solvable)
-switch solve --inputs-dir in/2030/p1 --outputs-dir out/2030/p1
-```
-
-(If you are using PowerShell in Windows, you will need to type `switch.exe` to
-avoid a conflict with its built-in `switch` command. You can get around this by
-going to File > Preferences > Settings and changing "Terminal Integrated Default
-Profile: Windows" to "Command Prompt".)
-
-(to add: solving batches of cases, customizing scenarios, possibly multi-year
-and/or myopic cases, based on
-https://github.com/switch-model/Switch-USA-PG/blob/main/README.md)
-
-# Updating local copy of the repository
-
-To update this repository and the PowerGenome submodule with the latest code
-from github, use
-
-```
-git pull --recurse-submodules
-```
-
-# Replicating this repository
-
-The data used in this study fall into two categories:
-
-- Settings and data stored in this github repository itself
-  (https://github.com/switch-model/Switch-USA-PG-ReEDS)
-- External data downloaded or created by the scripts discussed above
-
-This section provides some information on the origin of these. Users do not need
-to recreate these, since they are either part of the repository already,
-downloaded, or created automatically by the scripts run above. However, this
-information may be useful for people who want to replicate the upstream inputs
-or modify this workflow.
-
-## PowerGenome settings files
-
-The settings files (`pg/` directory of this repository) were originally prepared
-by Greg Schivley in May 2025 and uploaded to a reeds-ba branch of the
-PowerGenome/PowerGenome-examples repository. Matthias Fripp downloaded them to
-`pg/`from
-https://github.com/PowerGenome/PowerGenome-examples/tree/reeds-ba/ReEDS-BA and
-manually added or changed settings in pg/settings/*.yml to define inputs for
-this study. Parts of these files are also written automatically by
-`make_emission_policies.py` and `make_hist5_fuel_price_forecast.py`, discussed
-below.
-
-## External data
-
-The most important category of external data are the standard PowerGenome input
-data and resource profiles created by Greg Schivley. These are documented in
-pg_data.yml and downloaded by the `download_pg_data.py` script. 
-
-As noted in pg_data.yml, several files in the resource_groups folder had errors
-when downloaded from Greg Schivley's Google Drive, so we patched them with
-`patch_pg_resource_groups.py` and uploaded the patched folders to Matthias
-Fripp's Google Drive for downloading by `download_pg_data.py`. If you would like
-to re-create these files directly from Greg Schivley's versions, you can just
-run `python patch_pg_resource_groups.py`. That will download data from Greg
-Schivley's Google Drive and use it to create
-`pg_data/existing_resource_groups-patched/` and `pg_data/ReEDS-cpas-patched/`.
-(In this case, you can remove references to these folders from the
-`download_gdrive_files` section of `pg_data.yml`.)
-
-Similarly, `pg_data.yml` points to a "retro" version of the PUDL database
-(mostly from EIA) that Matthias Fripp created by copying data from the August
-2025 edition of PUDL into a new sqlite database with the PUDL schema used before
-December 2023. The `make_retro_pudl_data.py` script does this. See that script
-for additional information.
-
-After downloading the main data for PowerGenome, scripts were used to create
-various categories of additional input data for PowerGenome, as discussed below.
-The outputs of these scripts are part of the repository, but the scripts can be
-revised and/or re-run if needed to re-create or update the input data. These 
-should be run before running pg_to_switch.py to create Switch model inputs.
-
-**Load profiles, load growth forecasts and international exports.** Matthias
-Fripp created these using make_study_loads.py (which contains some additional
-documentation). The resulting inputs for PowerGenome are in the
-`pg/extra_inputs` folder of this repository. The **baseline load profiles** come
-from the load_curves_nrel_reeds in pg_data/pg_misc_tables_efs_2025.3.sqlite (see
-pg_data.yml) and may originate directly from
-[ReEDS](https://github.com/NREL/ReEDS-2.0/tree/main/inputs/load). **Zonal load
-growth rates** come from an [ICF
-study](https://www.icf.com/insights/energy/demand-growth-challenges-opportunities-utilities)
-and were converted from map images to zonal data via
-`growth_rates/retrieve_icf_growth.py`, including manual image editing at several
-stages documented there (mainly to remove text that obscured map colors and
-ensure that borders were correct). **International exports** come from EIA
-interchange data via PUDL. This model treats them as additional loads in the
-exporting zone.
-
-**Clean energy standards (CES), Renewable Portfolio Standards (RPS),**
-**minimum/maximum capacity requirements and carbon policies.** The
-`make_emission_policies.py` script implements these by reading rules from the
-ReEDS repository on github.com and creating several files and .yml sections with
-equivalent terms in the pg/settings and pg/extra_inputs directories. This also
-creates national caps on new wind, solar, nuclear and gas power plant
-development based on near-term market conditions, as documented near the top of
-the script. These are the files and sections created by
-`make_emission_policies.py`:
-
-  - `emission_policies_current.csv`: current CO2 policies
-  - `emission_policies_decarb.csv`: national cap / carbon tax case
-  - `model_definition.yml/generator_columns` and `resource_tags.yml/model_tag_names`: RPS, CES and minimum-capacity tags that should be attached to generators (just defines the tags, doesn't assign values)
-  - `scenario_management.yml/settings_management/[various years]/all_cases`: levels for minimum and maximum capacity requirements
-  - `regional_resource_tags.yml`: generator eligibility for state RPS, CES and minimum-capacity programs
-    - eligibility for max-capacity programs (the national wind ban (`MaxCapTag_WindGrowth`) and an optional ban on individual technologies (`MaxCapTag_Ban`)) are specified manually in `model_definition.yml/generator_columns`, `resource_tags.yml/model_tag_values` and possibly `scenario_management.yml/settings_management/` as needed.
-
-**"hist5" fuel price forecasts**. The `make_hist5_fuel_price_forecast.py` script
-retrieves historical fuel prices by state for 2020-23 (eventually 2024) using
-the EIA open data API, then converts them to 2024 dollars and averages to create
-a "persistence" forecast for later years. This is placed in the user_fuel_price
-key if the user chooses a case with `fuel_price_forecast` equal to 'hist5' in
-pg/settings/extra_inputs/scenario_inputs.csv. Currently all the scenarios are
-set to use this flag.
-
-**Coal plant closures**. The `update_coal_closures.py` script retrieves data on
-expected near-term coal plant closures from [Global Energy
-Monitor](https://globalenergymonitor.org/projects/global-coal-plant-tracker/download-data/)
-and uses them to update retirement dates in the local copy of EIA 860m data
-maintained by PowerGenome.
-
-# Generating Switch inputs on a high performance computing (HPC) cluster
-
-On an HPC system that uses the slurm scheduling manager, the cases can be setup
-in parallel as follows:
-
-```
-# generate all the cases (up to 24 unique ones) defined in scenario_inputs.csv
-sbatch pg_to_switch.slurm pg/settings switch/in/ --myopic
-
-# generate two specific cases (--array argument tells which items from the 
-# --case-id list to run)
-sbatch --array=1-2 pg_to_switch.slurm pg/settings switch/in/ --case-id p1 --case-id s20x1 --myopic
-```
-
-The `--myopic` flag is used here to ensure that the 2024 and 2030 cases 
-are setup as separate models.
-
-The `pg_to_switch.slurm` batch definition will run multiple copies of the
-`pg_to_switch.py` script in an array with the arguments provided. It passes the
-task ID of each job within the array (by default elements 1-24) as a
-`--case-index` argument to the `pg_to_switch.py` script, which causes
-`pg_to_switch.py` to just setup that one case number from among all cases
-identified on the command line. You can adjust the `--array=n-m` at the start
-and `--case-id` arguments later in the line to choose which cases to prepare,
-e.g. this will just setup `s20x1`:
-
-```
-sbatch --array=1 pg_to_switch.slurm pg/settings switch/in/ --case-id s20x1 --myopic
-```
-
-As an alternative, you can run `sbatch setup_cases.slurm`, which will run
-`setup_cases.sh`. This will prepare all the cases one by one using a single
-machine.
