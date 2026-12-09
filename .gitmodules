@@ -3,3 +3,7 @@
 	url = https://github.com/melek2/PowerGenome.git
 	shallow = true
 	branch = switch-reeds
+[submodule "PowerGenome-tools"]
+	path = PowerGenome-tools
+	url = https://github.com/melek2/PowerGenome-tools.git
+	branch = switch-reeds
